@@ -49,7 +49,7 @@ class OfflineSession(BaseSession):
         raise AssertionError(f'Unexpected Telegram method {name}')
 
 
-class TelegramScenarioTests(unittest.IsolatedAsyncioTestCase):
+class TelegramTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         with patch.dict(os.environ, TEST_ENV):
             import Bot_test_legal as entry
@@ -63,12 +63,12 @@ class TelegramScenarioTests(unittest.IsolatedAsyncioTestCase):
         await self.state.clear()
         self.addAsyncCleanup(self.state.clear)
 
-    async def feed(self, user=None, *, text=None, callback=None, document=None):
+    async def feed(self, user=None, *, text=None, callback=None, document=None, chat=None):
         user = user or self.admin
         self.counter += 1
         author = {'id': user, 'is_bot': False, 'first_name': 'Test'}
         message = {'message_id': self.counter, 'date': 1770000000,
-                   'chat': {'id': user, 'type': 'private'}, 'from_user': author}
+                   'chat': chat or {'id': user, 'type': 'private'}, 'from_user': author}
         if callback is not None:
             message['text'] = 'Экран'
             payload = {'callback_query': {'id': str(self.counter), 'from_user': author,
@@ -88,6 +88,8 @@ class TelegramScenarioTests(unittest.IsolatedAsyncioTestCase):
     def callbacks(self):
         return {b.callback_data for row in self.screen().reply_markup.inline_keyboard for b in row}
 
+
+class TelegramScenarioTests(TelegramTestCase):
     async def test_real_csv_reaches_accounting_through_text_guard(self):
         csv_data = tax.import_template() + b'a;10.09.2026;Receipt;income;2500;;;Test;2026\n'
 

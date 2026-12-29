@@ -12,8 +12,11 @@ import json
 import database as _db
 import Bot_test as app
 import payments as _payments
+from booking_visibility_rules import can_request_admin_link
 from fiscal_agent import get_tutor_phone
 from fiscal_receipts import snapshot_booking_prepayment
+from runtime_hardening import _distributed_lock
+from subscription_resolution import _matching_package_candidate_exists
 
 legacy = app.legacy
 _booking_locks: dict[int, asyncio.Lock] = {}
@@ -108,6 +111,27 @@ async def _sbp_link_for_existing(payment_id: str):
 
 
 async def _idempotent_create_and_send_payment(source, bot, booking, email, booking_id):
+    return await _booking_payment(source, booking_id, link_only=False, bot=bot, email=email)
+
+
+async def get_admin_payment_link(message, booking_id: int):
+    """Share the two student bots' payment lock, without running delivery hooks."""
+    async with _distributed_lock(f"booking-payment:{booking_id}"):
+        result = await _booking_payment(message, booking_id, link_only=True)
+        if not result.get("payment_url"):
+            return None  # The private chat already received the reason.
+        current = await _db.get_booking(booking_id)
+        if (not can_request_admin_link(current)
+                or current.get("tinkoff_payment_id") != result["payment_id"]
+                or (current.get("amount") or 0) <= 0
+                or await _matching_package_candidate_exists(current)):
+            await message.answer("Данные занятия изменились. Откройте карточку заново.")
+            return None
+        return current, result["payment_url"]
+
+
+async def _booking_payment(source, booking_id, *, link_only, bot=None, email=None):
+    """In link_only mode only the private admin chat receives errors."""
     booking_id = int(booking_id)
     async with _lock_for(booking_id):
         current = await _db.get_booking(booking_id)
@@ -115,15 +139,29 @@ async def _idempotent_create_and_send_payment(source, bot, booking, email, booki
             await _respond(source, "Запись не найдена или её статус уже изменился.")
             return {"payment_id": None, "link_sent": False, "reason": "invalid_booking"}
 
+        if link_only:
+            if not can_request_admin_link(current) or not current.get("student_id"):
+                await _respond(source, "Для этой записи отдельная оплата недоступна.")
+                return {"link_sent": False, "reason": "invalid_booking"}
+            # The normal subscription resolver can consume a unit. Looking up
+            # a link must never reserve one or activate a pending package.
+            if await _matching_package_candidate_exists(current):
+                await _respond(source, "Проверьте абонемент ученика. Отдельная ссылка не выдана.")
+                return {"link_sent": False, "reason": "subscription_conflict"}
+
         existing_payment_id = current.get("tinkoff_payment_id")
         renewing = False
         if existing_payment_id:
+            if link_only and (current.get("amount") or 0) <= 0:
+                await _respond(source, "Проверьте сумму платежа за занятие. Ссылка не выдана.")
+                return {"link_sent": False, "reason": "price_missing"}
             action = await _payments.booking_payment_action(str(existing_payment_id))
             if action == "paid":
-                await legacy.process_booking_payment_status(booking_id, "CONFIRMED")
+                if not link_only:
+                    await legacy.process_booking_payment_status(booking_id, "CONFIRMED")
                 await _respond(source, "✅ Оплата уже получена. Новая ссылка не требуется.")
                 return {"payment_id": str(existing_payment_id), "link_sent": False, "reason": "already_paid"}
-            if action in {"unavailable", "blocked"}:
+            if action not in {"renew", "reuse"}:
                 await _respond(source, "Не удалось выдать ссылку: платёж обрабатывается или его статус недоступен. Попробуйте позже.")
                 return {"payment_id": str(existing_payment_id), "link_sent": False, "reason": action}
             renewing = action == "renew"
@@ -137,11 +175,20 @@ async def _idempotent_create_and_send_payment(source, bot, booking, email, booki
                     "Новый платёж автоматически не создаётся, чтобы исключить двойную оплату.",
                 )
                 return {"payment_id": str(existing_payment_id), "link_sent": False, "reason": "no_sbp_url"}
+            if link_only:
+                return {"payment_id": str(existing_payment_id), "payment_url": payment_url, "link_sent": False}
             await _save_payment_url(booking_id, payment_url)
             amount_kop = int(current.get("amount") or 0)
             price_rub = amount_kop / 100 if amount_kop else 0
             delivered = await _send_payment_link(source, bot, current, booking_id, payment_url, price_rub)
             return {"payment_id": str(existing_payment_id), "link_sent": delivered, "reused": True}
+
+        if link_only:
+            platform = current.get("user_platform") or "telegram"
+            email = await _db.get_student_email(platform, int(current["user_id"]))
+            if not legacy.valid_email(email):
+                await _respond(source, "Для чека нужен e-mail ученика. Попросите его указать адрес в разделе «Оплата».")
+                return {"link_sent": False, "reason": "email_required"}
 
         tutors = await legacy.get_all_tutors()
         tutor = tutors.get(current["tutor_id"])
@@ -198,10 +245,15 @@ async def _idempotent_create_and_send_payment(source, bot, booking, email, booki
         )
 
         if payment_id:
-            if renewing:
-                attached = await _db.replace_expired_booking_payment(
-                    booking_id, str(existing_payment_id), str(payment_id),
-                )
+            if renewing or link_only:
+                if renewing:
+                    attached = await _db.replace_expired_booking_payment(
+                        booking_id, str(existing_payment_id), str(payment_id),
+                    )
+                else:
+                    attached = await _db.attach_initial_booking_payment(
+                        current, str(payment_id), amount_kop, percent,
+                    )
                 if not attached:
                     await _payments.cancel_full_payment(str(payment_id))
                     await _respond(source, "Статус занятия изменился. Откройте оплату заново.")
@@ -230,6 +282,9 @@ async def _idempotent_create_and_send_payment(source, bot, booking, email, booki
                 legacy.logging.exception("Не удалось сохранить фискальный snapshot booking=%s", booking_id)
 
         if not payment_id:
+            if link_only:
+                await _respond(source, "Не удалось создать платёж. Проверьте реквизиты для чека и статус в Т-Банке.")
+                return {"payment_id": None, "link_sent": False, "reason": "payment_init_failed"}
             await legacy.send_to_user(
                 current["user_id"],
                 current.get("user_platform", "telegram"),
@@ -248,6 +303,8 @@ async def _idempotent_create_and_send_payment(source, bot, booking, email, booki
             return {"payment_id": str(payment_id), "link_sent": False, "reason": "no_sbp_url"}
 
         await _save_payment_url(booking_id, payment_url)
+        if link_only:
+            return {"payment_id": str(payment_id), "payment_url": payment_url, "link_sent": False}
         refreshed = await _db.get_booking(booking_id) or current
         delivered = await _send_payment_link(source, bot, refreshed, booking_id, payment_url, price_rub)
         if delivered and not renewing:

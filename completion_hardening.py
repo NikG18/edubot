@@ -16,7 +16,7 @@ from datetime import datetime
 import database as _db
 import fiscal_receipts
 import subscription_hardening as subs
-from booking_visibility_rules import payment_delivery_note
+from booking_visibility_rules import can_request_admin_link, payment_delivery_note
 
 
 async def _trial_only_cleanup(legacy):
@@ -175,6 +175,11 @@ async def _render_admin_booking_with_completion(legacy, call, booking_id: int):
         f"{subscription_line}{cancelled_line}{finalization_line}"
     )
     buttons = []
+    if can_request_admin_link(booking):
+        buttons.append([legacy.InlineKeyboardButton(
+            text="🔗 Получить ссылку для себя",
+            callback_data=f"admin_booking_link_{booking_id}",
+        )])
     if booking["status"] == "paid" and lesson_ended:
         buttons.append([legacy.InlineKeyboardButton(
             text="✅ Занятие проведено",
