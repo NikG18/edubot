@@ -37,6 +37,7 @@ from acquisition_hardening import install_telegram_acquisition_hardening
 from subject_booking_hardening import install_telegram_subject_booking
 from tutor_info_photo_hardening import install_telegram_tutor_info_photo_hardening
 from agent_reports import install_telegram_agent_reports
+from admin_payment_link import install_telegram_admin_payment_link
 
 install_financial_hardening(app)
 install_telegram_financial_display_hardening(app)
@@ -53,6 +54,7 @@ install_telegram_payment_hardening(app)
 install_subscription_cancel_release(app)
 install_completed_cancellation_guard(app)
 install_telegram_completion_hardening(app)
+install_telegram_admin_payment_link(app.legacy)
 install_telegram_payment_poll_hardening(app)
 install_telegram_materials_guard(app)
 install_telegram_input_hardening(app)

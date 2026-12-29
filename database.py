@@ -345,6 +345,8 @@ def _booking_dict(row) -> dict:
         "user_platform": row["user_platform"],
         "student_id": row["student_id"],
         "booking_type": row["booking_type"],
+        "subscription_id": row.get("subscription_id"),
+        "subscription_unit_index": row.get("subscription_unit_index"),
         "trial_consumed": bool(row["trial_consumed"]),
         "trial_email": row["trial_email"],
         "payment_notified": bool(row["payment_notified"]),
@@ -874,6 +876,24 @@ async def get_booking_events(booking_id: int) -> list:
             booking_id,
         )
     return [dict(row) for row in rows]
+
+
+async def attach_initial_booking_payment(booking: dict, payment_id: str,
+                                         amount_kop: int, commission_percent: int) -> bool:
+    """Attach an admin-requested payment only if the confirmed lesson is unchanged."""
+    await _ensure_pool()
+    async with _legacy.pool.acquire() as conn:
+        attached = await conn.fetchval(
+            """UPDATE bookings
+               SET tinkoff_payment_id=$2, amount=$3, commission_percent=$4, updated_at=NOW()
+               WHERE id=$1 AND status='confirmed' AND booking_type='regular'
+                 AND NULLIF(tinkoff_payment_id, '') IS NULL AND updated_at=$5
+                 AND COALESCE(refund_status, 'none')='none' AND subscription_id IS NULL
+               RETURNING id""",
+            booking["id"], str(payment_id), int(amount_kop), int(commission_percent),
+            booking["updated_at"],
+        )
+    return attached is not None
 
 
 async def replace_expired_booking_payment(booking_id: int, old_payment_id: str,

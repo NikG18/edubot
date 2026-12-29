@@ -23,6 +23,15 @@ def can_offer_separate_payment(booking: dict | None) -> bool:
     )
 
 
+def can_request_admin_link(booking: dict | None) -> bool:
+    return (
+        can_offer_separate_payment(booking)
+        and booking.get("booking_type") == "regular"
+        and not booking.get("subscription_id")
+        and (booking.get("refund_status") or "none") == "none"
+    )
+
+
 def payment_delivery_note(booking: dict | None) -> str:
     """A payment substate never replaces confirmed or makes a lesson paid."""
     if not booking or booking.get("status") != "confirmed" or is_trial_booking(booking):
